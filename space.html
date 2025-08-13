@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="no">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Romskip – piler for å styre, Space for å skyte</title>
+  <style>
+    html, body { height:100%; margin:0; background:#05070d; color:#e9eef4; font-family:System-ui, Arial, sans-serif; }
+    .wrap { display:flex; flex-direction:column; height:100%; }
+    header { padding:8px 12px; display:flex; gap:16px; align-items:center; border-bottom:1px solid #101521; }
+    header b { color:#9dd2ff; }
+    #hud { margin-left:auto; display:flex; gap:16px; font-variant-numeric:tabular-nums; }
+    #game { flex:1; position:relative; }
+    canvas { width:100%; height:100%; display:block; background:radial-gradient(1200px 700px at 50% 120%, #04060b 0%, #02040a 60%, #000308 100%); }
+    .toast {
+      position:absolute; left:50%; top:16px; transform:translateX(-50%);
+      background:rgba(0,0,0,.5); padding:8px 12px; border:1px solid #1d2436; border-radius:8px; backdrop-filter: blur(4px);
+      font-size:14px;
+    }
+    .muted { color:#9aa8be; }
+    footer { padding:8px 12px; font-size:13px; color:#9aa8be; border-top:1px solid #101521; }
+    kbd { background:#0e1320; border:1px solid #1e2740; border-bottom-color:#151c31; padding:2px 6px; border-radius:6px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <b>ROMSKIP</b>
+      <span class="muted">← → for å styre • <kbd>Space</kbd> skyter • <kbd>Enter</kbd> restart</span>
+      <div id="hud">
+        <span>Score: <b id="score">0</b></span>
+        <span>Liv: <b id="lives">3</b></span>
+        <span>Fart: <b id="speed">0</b></span>
+        <span class="muted">Treghet ved treff aktiv</span>
+      </div>
+    </header>
+    <div id="game">
+      <canvas id="c"></canvas>
+      <div id="toast" class="toast" style="display:none;"></div>
+    </div>
+    <footer>
+      Store fiender tåler flere skudd og gir mer poeng. Når du blir truffet, senkes farten en kort stund (kan stables, min 30 % av basisfart).
+    </footer>
+  </div>
+
+  <script>
+  (() => {
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const scoreEl = document.getElementById('score');
+    const livesEl = document.getElementById('lives');
+    const speedEl = document.getElementById('speed');
+    const toast = document.getElementById('toast');
+
+    // Resize canvas to device pixels
+    function fit() {
+      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+      const { clientWidth:w, clientHeight:h } = canvas;
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    const observer = new ResizeObserver(fit);
+    observer.observe(canvas);
+
+    // Game state
+    const keys = new Set();
+    let gameOver = false;
+    let score = 0;
+
+    // Player
+    const player = {
+      x: 300, y: 0, w: 40, h: 18,
+      baseSpeed: 5,
+      speed: 5,
+      slowEffects: [], // {until:number, factor:number}
+      lives: 3,
+      cooldown: 0,
+    };
+
+    // Bullets, enemies, particles
+    const shots = [];
+    const enemies = [];
+    const particles = [];
+
+    // Utility
+    const rand = (a, b) => a + Math.random() * (b - a);
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const nowMs = () => performance.now();
+
+    // Input
+    function preventScrollKeys(e) {
+      if (['ArrowLeft','ArrowRight','Space'].includes(e.code)) {
+        e.preventDefault();
+      }
+    }
+    addEventListener('keydown', e => {
+      preventScrollKeys(e);
+      keys.add(e.code);
+      if (e.code === 'Enter' && gameOver) reset();
+    });
+    addEventListener('keyup', e => keys.delete(e.code));
+
+    // Game controls
+    function reset() {
+      gameOver = false;
+      score = 0;
+      player.lives = 3;
+      player.x = canvas.clientWidth / 2;
+      player.y = canvas.clientHeight - 80;
+      player.slowEffects = [];
+      player.speed = player.baseSpeed;
+      shots.length = 0;
+      enemies.length = 0;
+      particles.length = 0;
+      spawnTimer = 0;
+      toast.style.display = 'none';
+      loopLast = nowMs();
+    }
+
+    // Spawning
+    let spawnTimer = 0;
+    function spawnEnemy() {
+      // Size influences HP and score
+      const size = rand(18, 56);
+      const hp = Math.max(1, Math.ceil(size / 18));
+      const e = {
+        x: rand(30, canvas.clientWidth - 30),
+        y: -size,
+        r: size,
+        hp,
+        maxHp: hp,
+        vy: rand(1.2, 2.6) + size * 0.01,
+        blink: 0,
+        value: 30 + Math.round(size * 2) + hp * 10
+      };
+      enemies.push(e);
+    }
+
+    function shoot() {
+      if (player.cooldown > 0) return;
+      player.cooldown = 140; // ms
+      shots.push({ x: player.x, y: player.y - player.h/2, vy: -8, r: 3 });
+      // little muzzle flash particles
+      for (let i=0;i<6;i++) {
+        particles.push({
+          x: player.x, y: player.y - player.h/2,
+          vx: rand(-0.8,0.8), vy: rand(-1.5,-0.2),
+          life: rand(120,220), t: 0, kind: 'muzzle'
+        });
+      }
+    }
+
+    // Slowdown application on hit
+    function applySlowdown() {
+      const duration = 2200;   // ms per treff
+      const factor   = 0.6;    // hver effekt reduserer til 60% av nåværende
+      const until = nowMs() + duration;
+      player.slowEffects.push({ until, factor });
+      // begrens total effekt (min 30% av basisfart)
+      // (beregnes i updateSpeed)
+      showToast('TREFF! Farten senkes en stund.');
+    }
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.style.display = 'block';
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => toast.style.display = 'none', 1200);
+    }
+
+    // Physics + collisions
+    function rectCircleOverlap(rx, ry, rw, rh, cx, cy, cr) {
+      // clamp circle center to rect
+      const nx = clamp(cx, rx - rw/2, rx + rw/2);
+      const ny = clamp(cy, ry - rh/2, ry + rh/2);
+      const dx = cx - nx, dy = cy - ny;
+      return (dx*dx + dy*dy) <= cr*cr;
+    }
+
+    function updateSpeed() {
+      const t = nowMs();
+      // fjern utløpte effekter
+      player.slowEffects = player.slowEffects.filter(s => s.until > t);
+      // produkt av faktorer
+      let factor = 1;
+      for (const s of player.slowEffects) factor *= s.factor;
+      const minFactor = 0.30;
+      factor = Math.max(minFactor, factor);
+      player.speed = player.baseSpeed * factor;
+    }
+
+    // Rendering helpers
+    function drawShip(x, y, w, h) {
+      // kropp
+      ctx.beginPath();
+      ctx.moveTo(x, y - h/2);
+      ctx.lineTo(x - w/2, y + h/2);
+      ctx.lineTo(x + w/2, y + h/2);
+      ctx.closePath();
+      ctx.fillStyle = '#8ecbff';
+      ctx.fill();
+      // cockpit
+      ctx.beginPath();
+      ctx.ellipse(x, y, w*0.16, h*0.22, 0, 0, Math.PI*2);
+      ctx.fillStyle = '#e6f4ff';
+      ctx.fill();
+      // eksos
+      const flick = (Math.sin(perf/60)+1)/2;
+      ctx.beginPath();
+      ctx.moveTo(x, y + h/2);
+      ctx.lineTo(x - w*0.18, y + h/2 + 10 + flick*6);
+      ctx.lineTo(x + w*0.18, y + h/2 + 10 + flick*6);
+      ctx.closePath();
+      ctx.fillStyle = '#ffb347';
+      ctx.fill();
+    }
+
+    function drawEnemy(e) {
+      ctx.save();
+      ctx.translate(e.x, e.y);
+      // kropp (sirkel)
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r, 0, Math.PI*2);
+      ctx.fillStyle = e.blink > 0 ? '#ffd2d2' : '#91ffa2';
+      ctx.fill();
+      // «motorstriper»
+      ctx.globalAlpha = 0.2;
+      for (let i=0;i<6;i++) {
+        ctx.beginPath();
+        ctx.arc(0, 0, e.r - i*3, 0, Math.PI*2);
+        ctx.strokeStyle = '#00ff66';
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function explode(x, y, base=1) {
+      const n = 18 + Math.floor(base * 10);
+      for (let i=0;i<n;i++) {
+        const a = Math.random() * Math.PI * 2;
+        const s = rand(1, 4+base*2);
+        particles.push({
+          x, y,
+          vx: Math.cos(a)*s, vy: Math.sin(a)*s,
+          life: rand(600, 1200),
+          t: 0,
+          kind: 'expl'
+        });
+      }
+    }
+
+    // Loop
+    let loopLast = nowMs();
+    let perf = 0;
+
+    function loop() {
+      const t = nowMs();
+      const dt = t - loopLast; // ms
+      loopLast = t;
+      perf += dt;
+
+      // Clear
+      ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+
+      // Update player speed from slow effects
+      updateSpeed();
+
+      // Input
+      if (keys.has('ArrowLeft'))  player.x -= player.speed;
+      if (keys.has('ArrowRight')) player.x += player.speed;
+      if (keys.has('Space')) shoot();
+
+      player.x = clamp(player.x, 20, canvas.clientWidth - 20);
+      player.y = canvas.clientHeight - 70;
+
+      // Cooldown
+      player.cooldown = Math.max(0, player.cooldown - dt);
+
+      // Spawn enemies
+      spawnTimer -= dt;
+      const targetInterval = 650; // ms
+      if (spawnTimer <= 0) {
+        spawnEnemy();
+        spawnTimer = targetInterval * rand(0.6, 1.2);
+      }
+
+      // Update enemies
+      for (let i=enemies.length-1; i>=0; i--) {
+        const e = enemies[i];
+        e.y += e.vy;
+        e.blink = Math.max(0, e.blink - dt);
+
+        // Collision with player
+        if (rectCircleOverlap(player.x, player.y, player.w, player.h, e.x, e.y, e.r)) {
+          // apply slowdown and damage
+          applySlowdown();
+          player.lives -= 1;
+          livesEl.textContent = player.lives;
+          explode(e.x, e.y, e.r/20);
+          enemies.splice(i,1);
+          if (player.lives <= 0) {
+            gameOver = true;
+            toast.innerHTML = `GAME OVER – <b>Score ${score}</b><br>Trykk <kbd>Enter</kbd> for å spille igjen`;
+            toast.style.display = 'block';
+          }
+          continue;
+        }
+
+        // Remove if passed bottom => treat as miss (penalty)
+        if (e.y - e.r > canvas.clientHeight) {
+          enemies.splice(i,1);
+          score = Math.max(0, score - 25);
+          scoreEl.textContent = score;
+        }
+      }
+
+      // Update shots
+      for (let i=shots.length-1; i>=0; i--) {
+        const s = shots[i];
+        s.y += s.vy;
+        if (s.y < -10) { shots.splice(i,1); continue; }
+
+        // Hit test vs enemies
+        for (let j=enemies.length-1; j>=0; j--) {
+          const e = enemies[j];
+          const dx = s.x - e.x, dy = s.y - e.y;
+          if (dx*dx + dy*dy <= (e.r + s.r)*(e.r + s.r)) {
+            // hit
+            e.hp -= 1;
+            e.blink = 120;
+            score += 10;
+            scoreEl.textContent = score;
+            shots.splice(i,1);
+            if (e.hp <= 0) {
+              score += e.value; // destroy bonus
+              scoreEl.textContent = score;
+              explode(e.x, e.y, e.r/18);
+              enemies.splice(j,1);
+            }
+            break;
+          }
+        }
+      }
+
+      // Update particles
+      for (let i=particles.length-1; i>=0; i--) {
+        const p = particles[i];
+        p.t += dt;
+        p.x += p.vx;
+        p.y += p.vy;
+        // light gravity for explosion bits
+        if (p.kind === 'expl') p.vy += 0.02;
+        if (p.t > p.life) particles.splice(i,1);
+      }
+
+      // Draw starfield
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#0a0f1f';
+      for (let s=0; s<60; s++) {
+        const y = (perf*0.05 + s*9) % canvas.clientHeight;
+        const x = (s * 97) % canvas.clientWidth;
+        ctx.fillRect(x, y, 2, 2);
+      }
+
+      // Draw enemies
+      enemies.forEach(drawEnemy);
+
+      // Draw shots
+      ctx.fillStyle = '#ffd26a';
+      shots.forEach(s => {
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI*2);
+        ctx.fill();
+      });
+
+      // Draw particles
+      particles.forEach(p => {
+        const a = 1 - p.t / p.life;
+        ctx.globalAlpha = Math.max(0, a);
+        ctx.fillStyle = p.kind === 'expl' ? '#ff8855' : '#ffe7a3';
+        ctx.fillRect(p.x, p.y, 2, 2);
+        ctx.globalAlpha = 1;
+      });
+
+      // Draw player (with visual slow cue)
+      if (player.slowEffects.length) {
+        // halo for slow effect
+        ctx.globalAlpha = 0.35;
+        ctx.beginPath();
+        ctx.ellipse(player.x, player.y+4, player.w*0.8, player.h*0.9, 0, 0, Math.PI*2);
+        ctx.fillStyle = '#91a8ff';
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      drawShip(player.x, player.y, player.w, player.h);
+
+      // HUD numbers
+      speedEl.textContent = player.speed.toFixed(2);
+      // Score handled on events
+
+      if (!gameOver) requestAnimationFrame(loop);
+    }
+
+    // Initialize sizes and start
+    function boot() {
+      fit();
+      reset();
+      requestAnimationFrame(loop);
+    }
+    // Kick after layout
+    setTimeout(boot, 0);
+
+    // Ensure canvas element occupies the container correctly on load
+    window.addEventListener('load', fit);
+  })();
+  </script>
+</body>
+</html>
